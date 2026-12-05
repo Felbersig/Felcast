@@ -1,0 +1,257 @@
+package com.felcast.receiver
+
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
+import android.util.Log
+import com.felcast.common.Aoa
+import java.io.Closeable
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+
+private const val TAG = "FelcastAoa"
+
+/** Lien ouvert vers le telephone bascule en mode accessoire. */
+class AoaLink(
+    private val connection: UsbDeviceConnection,
+    private val usbInterface: UsbInterface,
+    val input: InputStream,
+    val output: OutputStream,
+) : Closeable {
+
+    override fun close() {
+        runCatching { (input as? UsbBulkInputStream)?.stop() }
+        runCatching { input.close() }
+        runCatching { output.close() }
+        runCatching { connection.releaseInterface(usbInterface) }
+        runCatching { connection.close() }
+    }
+}
+
+/**
+ * Cote projecteur : detecte le telephone, le bascule en mode accessoire, puis
+ * ouvre le tuyau bulk.
+ *
+ * La bascule provoque une reenumeration USB : l appareil disparait puis
+ * reapparait sous l identifiant Google 0x18D1. L appelant doit donc reagir au
+ * broadcast ACTION_USB_DEVICE_ATTACHED pour reprendre la sequence.
+ */
+class AoaHost(private val usb: UsbManager) {
+
+    private companion object {
+        const val CTRL_TIMEOUT_MS = 3000
+        const val TYPE_IN = 0xC0
+        const val TYPE_OUT = 0x40
+
+        val EXCLUDED_CLASSES = setOf(
+            UsbConstants.USB_CLASS_HUB,
+            UsbConstants.USB_CLASS_AUDIO,
+            UsbConstants.USB_CLASS_VIDEO,
+            UsbConstants.USB_CLASS_HID,
+            UsbConstants.USB_CLASS_MASS_STORAGE,
+            UsbConstants.USB_CLASS_PRINTER,
+            UsbConstants.USB_CLASS_CDC_DATA,
+            UsbConstants.USB_CLASS_COMM,
+        )
+    }
+
+    /**
+     * Appareils susceptibles d etre un telephone.
+     *
+     * On ecarte les classes qui ne parlent jamais AOA : la camera interne du
+     * projecteur, les concentrateurs, le clavier et les cles USB. Sans ce
+     * filtre l app reclamerait une autorisation pour chacun d eux a chaque
+     * demarrage.
+     */
+    fun switchCandidates(): List<UsbDevice> =
+        usb.deviceList.values.filter { dev -> !isAccessory(dev) && couldBePhone(dev) }
+
+    private fun couldBePhone(dev: UsbDevice): Boolean {
+        if (dev.deviceClass in EXCLUDED_CLASSES) return false
+        for (i in 0 until dev.interfaceCount) {
+            if (dev.getInterface(i).interfaceClass in EXCLUDED_CLASSES) return false
+        }
+        return true
+    }
+
+    fun accessories(): List<UsbDevice> = usb.deviceList.values.filter { isAccessory(it) }
+
+    fun isAccessory(dev: UsbDevice): Boolean = Aoa.isAccessoryMode(dev.vendorId, dev.productId)
+
+    /**
+     * Demande la bascule en mode accessoire.
+     *
+     * Renvoie true si l appareil a accepte : il va alors se reenumerer.
+     */
+    fun requestAccessoryMode(dev: UsbDevice): Boolean {
+        val conn = usb.openDevice(dev) ?: run {
+            Log.w(TAG, "ouverture impossible de ${dev.deviceName}")
+            return false
+        }
+        try {
+            val buf = ByteArray(2)
+            val n = conn.controlTransfer(TYPE_IN, Aoa.REQ_GET_PROTOCOL, 0, 0, buf, 2, CTRL_TIMEOUT_MS)
+            if (n < 2) {
+                Log.d(TAG, "${dev.deviceName} ne repond pas au protocole AOA (n=$n)")
+                return false
+            }
+            val protocol = ((buf[1].toInt() and 0xFF) shl 8) or (buf[0].toInt() and 0xFF)
+            if (protocol < 1) {
+                Log.d(TAG, "${dev.deviceName} : AOA non supporte (version $protocol)")
+                return false
+            }
+            Log.i(TAG, "${dev.deviceName} supporte AOA version $protocol")
+
+            sendString(conn, Aoa.STR_MANUFACTURER, Aoa.MANUFACTURER)
+            sendString(conn, Aoa.STR_MODEL, Aoa.MODEL)
+            sendString(conn, Aoa.STR_DESCRIPTION, Aoa.DESCRIPTION)
+            sendString(conn, Aoa.STR_VERSION, Aoa.VERSION)
+            sendString(conn, Aoa.STR_URI, Aoa.URI)
+            sendString(conn, Aoa.STR_SERIAL, Aoa.SERIAL)
+
+            val started = conn.controlTransfer(TYPE_OUT, Aoa.REQ_START, 0, 0, null, 0, CTRL_TIMEOUT_MS)
+            if (started < 0) {
+                Log.w(TAG, "ACCESSORY_START refuse")
+                return false
+            }
+            Log.i(TAG, "bascule en mode accessoire demandee, reenumeration attendue")
+            return true
+        } finally {
+            conn.close()
+        }
+    }
+
+    /** Ouvre le tuyau bulk sur un appareil deja bascule en mode accessoire. */
+    fun open(dev: UsbDevice): AoaLink {
+        val intf: UsbInterface = dev.getInterface(0)
+        var epIn: UsbEndpoint? = null
+        var epOut: UsbEndpoint? = null
+        for (i in 0 until intf.endpointCount) {
+            val ep = intf.getEndpoint(i)
+            if (ep.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
+            if (ep.direction == UsbConstants.USB_DIR_IN && epIn == null) epIn = ep
+            if (ep.direction == UsbConstants.USB_DIR_OUT && epOut == null) epOut = ep
+        }
+        if (epIn == null || epOut == null) {
+            throw IOException("points de terminaison bulk introuvables")
+        }
+
+        val conn = usb.openDevice(dev) ?: throw IOException("ouverture du peripherique impossible")
+        if (!conn.claimInterface(intf, true)) {
+            conn.close()
+            throw IOException("reservation de l interface impossible")
+        }
+        Log.i(TAG, "tuyau AOA ouvert (in=${epIn.address}, out=${epOut.address})")
+        return AoaLink(conn, intf, UsbBulkInputStream(conn, epIn), UsbBulkOutputStream(conn, epOut))
+    }
+
+    private fun sendString(conn: UsbDeviceConnection, index: Int, value: String) {
+        // La spec AOA exige des chaines terminees par un octet nul : le telephone
+        // compare ces valeurs a accessory_filter.xml pour choisir quelle
+        // application lancer au branchement.
+        val bytes = (value + "\u0000").toByteArray(Charsets.US_ASCII)
+        val n = conn.controlTransfer(TYPE_OUT, Aoa.REQ_SEND_STRING, 0, index, bytes, bytes.size, CTRL_TIMEOUT_MS)
+        if (n < 0) throw IOException("envoi de la chaine AOA $index refuse")
+    }
+}
+
+/**
+ * Flux de lecture sur un point de terminaison bulk.
+ *
+ * bulkTransfer ne distingue pas expiration et erreur : les deux renvoient -1.
+ * On retente donc jusqu a un silence prolonge, qui signe un debranchement.
+ */
+class UsbBulkInputStream(
+    private val conn: UsbDeviceConnection,
+    private val endpoint: UsbEndpoint,
+) : InputStream() {
+
+    private companion object {
+        const val TIMEOUT_MS = 1000
+        /** L emetteur reemet une image au moins toutes les 100 ms. */
+        const val SILENCE_LIMIT_MS = 10_000L
+    }
+
+    private val buf = ByteArray(16384)
+    private var pos = 0
+    private var count = 0
+
+    @Volatile
+    private var running = true
+
+    fun stop() {
+        running = false
+    }
+
+    override fun read(): Int {
+        if (pos >= count && !fill()) return -1
+        return buf[pos++].toInt() and 0xFF
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        if (pos >= count && !fill()) return -1
+        val n = minOf(len, count - pos)
+        System.arraycopy(buf, pos, b, off, n)
+        pos += n
+        return n
+    }
+
+    override fun available(): Int = count - pos
+
+    private fun fill(): Boolean {
+        val deadline = System.currentTimeMillis() + SILENCE_LIMIT_MS
+        while (running) {
+            val n = conn.bulkTransfer(endpoint, buf, buf.size, TIMEOUT_MS)
+            if (n > 0) {
+                pos = 0
+                count = n
+                return true
+            }
+            if (n == 0) continue
+            if (System.currentTimeMillis() > deadline) {
+                Log.w(TAG, "aucune donnee depuis $SILENCE_LIMIT_MS ms, lien considere rompu")
+                return false
+            }
+        }
+        return false
+    }
+
+    override fun close() {
+        running = false
+    }
+}
+
+/** Flux d ecriture sur un point de terminaison bulk, pour les messages de controle. */
+class UsbBulkOutputStream(
+    private val conn: UsbDeviceConnection,
+    private val endpoint: UsbEndpoint,
+) : OutputStream() {
+
+    private companion object {
+        const val TIMEOUT_MS = 2000
+        const val CHUNK = 16384
+    }
+
+    private val one = ByteArray(1)
+
+    override fun write(b: Int) {
+        one[0] = b.toByte()
+        write(one, 0, 1)
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        var sent = 0
+        while (sent < len) {
+            val chunk = minOf(CHUNK, len - sent)
+            val slice = if (off == 0 && chunk == b.size) b else b.copyOfRange(off + sent, off + sent + chunk)
+            val n = conn.bulkTransfer(endpoint, slice, chunk, TIMEOUT_MS)
+            if (n < 0) throw IOException("ecriture bulk echouee")
+            sent += n
+        }
+    }
+}

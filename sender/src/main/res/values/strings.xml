@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Felcast</string>
+    <string name="status_idle">Projecteur sur le meme reseau Wi-Fi, puis demarre</string>
+    <string name="status_casting">Diffusion en cours</string>
+    <string name="status_denied">Capture d ecran refusee</string>
+    <string name="status_no_audio">Sans autorisation micro, la diffusion sera muette</string>
+    <string name="btn_start">Demarrer la diffusion</string>
+    <string name="btn_stop">Arreter</string>
+    <string name="chan_name">Diffusion Felcast</string>
+    <string name="host_hint">Adresse IP du projecteur (vide = detection auto)</string>
+</resources>

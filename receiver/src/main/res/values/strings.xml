@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Felcast Receveur</string>
+    <string name="waiting">Demarrage du serveur</string>
+    <string name="waiting_net">En attente d une diffusion\n\nAdresse : %1$s</string>
+    <string name="linked">Emetteur connecte, attente du flux</string>
+</resources>
